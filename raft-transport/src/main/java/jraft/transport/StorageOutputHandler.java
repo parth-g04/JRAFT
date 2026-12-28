@@ -44,8 +44,12 @@ public final class StorageOutputHandler implements OutputHandler {
     @Override
     public void persistHardState(long term, Integer votedFor, long commitIndex) {
         try {
-            storage.persistHardState(new HardState(term, votedFor, commitIndex));
+            // WAL first, then hard state. hardstate.bin is durable as soon as it is renamed, so if it
+            // were written first, a crash before the WAL fsync could leave a durable commitIndex that
+            // points past (or at overwritten) log entries: recovery would refuse to start or apply
+            // entries that were never committed (BUGS.md 2026-11-22).
             storage.flush();
+            storage.persistHardState(new HardState(term, votedFor, commitIndex));
         } catch (IOException error) {
             throw new IllegalStateException("hard state persistence failed", error);
         }

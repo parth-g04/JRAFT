@@ -25,6 +25,10 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
       - name: Unit tests + 50-seed quick chaos
         run: make test
+      - name: Real-TCP chaos (2 seeds x 15 s) + Porcupine cross-check of its history
+        run: |
+          ./gradlew :server:realChaos -Pseed=1 -Pseconds=15 -Pruns=2
+          cd tools/porcupine-check && go run . ../../build/histories/real-1.jsonl
       - name: Upload failing histories
         if: failure()
         uses: actions/upload-artifact@v4
@@ -33,4 +37,5 @@ jobs:
           path: |
             build/histories/
             sim/build/histories/
+            server/build/histories/
           if-no-files-found: ignore

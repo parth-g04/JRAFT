@@ -1,0 +1,72 @@
+# Real multi-process cluster (Phase 8): 3 KV nodes + 1 proxy host + Prometheus + Grafana.
+# Every Raft link i -> j goes through the proxy host (route "i-j"), so scripts/chaos.sh can
+# partition nodes, make links lossy, and kill/restart containers while WorkloadMain runs.
+#
+#   make docker-up        # build + start
+#   make docker-chaos     # 60 s workload + chaos, then the history is checked
+#   Grafana: http://localhost:3000 (anonymous viewer), Prometheus: http://localhost:9090
+x-node: &node
+  build: { context: .., dockerfile: deploy/Dockerfile }
+  image: jraft-server
+  restart: "no"
+  networks: [raft]
+
+services:
+  proxy:
+    <<: *node
+    entrypoint: ["java", "-cp", "/app/lib/*", "jraft.server.ProxyMain"]
+    command: >-
+      --control-port 9000
+      --route 1-2=7012:node2:7000 --route 1-3=7013:node3:7000
+      --route 2-1=7021:node1:7000 --route 2-3=7023:node3:7000
+      --route 3-1=7031:node1:7000 --route 3-2=7032:node2:7000
+    ports: ["127.0.0.1:9000:9000"]
+
+  node1:
+    <<: *node
+    command: >-
+      --id 1 --members 1,2,3 --raft-port 7000 --client-port 8000 --metrics-port 9100 --data /data
+      --peer 2=proxy:7012 --peer 3=proxy:7013
+    ports: ["127.0.0.1:8001:8000", "127.0.0.1:9101:9100"]
+    volumes: ["node1:/data"]
+
+  node2:
+    <<: *node
+    command: >-
+      --id 2 --members 1,2,3 --raft-port 7000 --client-port 8000 --metrics-port 9100 --data /data
+      --peer 1=proxy:7021 --peer 3=proxy:7023
+    ports: ["127.0.0.1:8002:8000", "127.0.0.1:9102:9100"]
+    volumes: ["node2:/data"]
+
+  node3:
+    <<: *node
+    command: >-
+      --id 3 --members 1,2,3 --raft-port 7000 --client-port 8000 --metrics-port 9100 --data /data
+      --peer 1=proxy:7031 --peer 2=proxy:7032
+    ports: ["127.0.0.1:8003:8000", "127.0.0.1:9103:9100"]
+    volumes: ["node3:/data"]
+
+  prometheus:
+    image: prom/prometheus:v2.54.1
+    volumes: ["./prometheus.yml:/etc/prometheus/prometheus.yml:ro"]
+    ports: ["127.0.0.1:9090:9090"]
+    networks: [raft]
+
+  grafana:
+    image: grafana/grafana:11.2.0
+    environment:
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+    volumes:
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
+    ports: ["127.0.0.1:3000:3000"]
+    networks: [raft]
+
+networks:
+  raft: {}
+
+volumes:
+  node1: {}
+  node2: {}
+  node3: {}

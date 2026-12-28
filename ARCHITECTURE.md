@@ -1,104 +1,54 @@
-# J-Raft v2 — Architecture Specification
+# J-Raft architecture
 
-> The agent must first **read the existing J-Raft code** and map it onto this architecture (Phase 0). Keep what works; refactor incrementally; never rewrite everything at once.
+## 1. Consensus and drivers
 
-## 1. Target architecture
+The TCP deployment runs a single replicated key-value store. A separate deterministic simulator runs either one store or a controller and several shard groups. Both execute the same Java consensus code.
 
-```
- Clients (Clerk library: retries, clientId/seq, config cache)
-     │  GET/PUT/APPEND/DELETE(key)
-     ▼
- ┌───────────────────────────── Shard Controller (Raft group "ctrl", 3 nodes) ─────────┐
- │ state: list of Configs { num, shards[NShards] -> groupId, groups: groupId -> [servers]} │
- │ ops: Join(groupId, servers), Leave(groupId), Move(shard, groupId), Query(num)          │
- └────────────────────────────────────────────────────────────────────────────────────────┘
-     ▲ polls config every 100 ms
- ┌───┴──────────────────┐   ┌──────────────────────┐   ┌──────────────────────┐
- │ ShardKV group 100    │   │ ShardKV group 101    │   │ ShardKV group 102    │
- │ 3 × RaftNode + KV SM │   │ 3 × RaftNode + KV SM │   │ ...                  │
- │ owns shards {0..3}   │◄─►│ owns shards {4..7}   │   │                      │
- └──────────────────────┘   └──────────────────────┘   └──────────────────────┘
-          shard migration (pull-based: new owner fetches shard data + dedupe table)
-
- Each RaftNode:
-   RaftCore (pure state machine: handles messages & ticks, emits outputs)
-     ├── Storage: WAL segments + HardState file + Snapshot files
-     ├── Transport (interface): TcpTransport | SimTransport (fault-injecting)
-     └── StateMachine interface: apply(entry) -> result; snapshot(); restore(bytes)
+```mermaid
+flowchart LR
+    C[KvClient] --> S[KvServer event loop]
+    S --> R[RaftCore]
+    R -->|ordered outputs| S
+    S --> F[FileStorage]
+    S --> T[TcpTransport]
+    S --> K[KvStateMachine]
+    N[SimNode or GroupNode] --> R
+    N --> D[SimDisk]
+    N --> W[SimNetwork]
 ```
 
-### Key design choice: RaftCore as a deterministic state machine
-```java
-public final class RaftCore {
-  // No threads, no sockets, no clocks inside. Easy to test deterministically.
-  public List<Output> step(Message msg);    // RPC requests/responses
-  public List<Output> tick();               // logical time: election/heartbeat timers
-  public List<Output> propose(byte[] cmd);  // client command (leader only)
-}
-sealed interface Output permits Send, PersistHardState, AppendToLog, TruncateLog,
-     ApplyEntries, SaveSnapshot, ApplySnapshot, ReadReady {}
-```
-A `RaftNode` driver thread executes outputs in the correct order (**persist before send**). This mirrors etcd's raft library design and makes simulation testing possible.
+Each node owns its own core. A tick advances logical time. Messages and proposals return ordered effects. Only the driver touches files, timers or sockets. This separation lets a simulator interrupt execution between two storage calls.
 
-## 2. Storage format
-```
-data/<nodeId>/
-  hardstate.bin          [term:8][votedFor:8][commitIndex:8][crc:4]  written via write-temp + fsync + atomic rename
-  wal/00000000000000000001.seg   records: [len:4][crc32:4][type:1][index:8][term:8][payload]
-  wal/...                segment roll at 64 MB
-  snapshots/snap-<lastIndex>-<lastTerm>.bin   [header][state machine bytes][crc]
-```
-- **Group commit**: appends buffered; one `force(true)` per batch (≤ 2 ms window or 256 entries).
-- **Recovery**: load latest valid snapshot → replay WAL entries after snapshot index → truncate at first CRC failure.
-- **Compaction**: after snapshot at index i, delete segments whose last index ≤ i.
+A voter with no recent leader contact starts PreVote before increasing its term. Candidates need a majority of voters. A voter checks the candidate's last term and index and persists its choice before replying. The leader appends a no-op. Followers check the preceding index and term, reject mismatches with conflict information and replace conflicting uncommitted suffixes. The leader counts replicas to commit a current-term entry. Earlier entries commit with it. Application runs in index order.
 
-## 3. RPCs (binary framing over TCP; length-prefixed; versioned)
-- `RequestVote(term, candidateId, lastLogIndex, lastLogTerm, preVote:boolean)` (add **PreVote** to avoid disruptive elections from partitioned nodes)
-- `AppendEntries(term, leaderId, prevLogIndex, prevLogTerm, entries[], leaderCommit)` + reply with `conflictIndex/conflictTerm` for fast backtracking
-- `InstallSnapshot(term, leaderId, lastIncludedIndex, lastIncludedTerm, offset, data chunk, done)`
-- `ReadIndexRequest / Heartbeat-ack` correlation via `readId`
-- Client: `ClientRequest{clientId, seq, op, key, value, configNum}` → `ClientReply{status: OK|NO_KEY|WRONG_LEADER(hint)|WRONG_GROUP|TIMEOUT, value}`
+The core supports one membership change at a time. A learner receives entries without voting. Once caught up it can be promoted. Quorums use the latest appended configuration, and a removed leader steps down on commitment. The simulator exercises these transitions. The TCP process starts with a supplied peer list and has no public reconfiguration command.
 
-## 4. KV state machine
-```java
-Map<Integer shardId, ShardState> shards;   // ShardState { Map<String,String> data; Status: SERVING|PULLING|BEPULLING|GCING }
-Map<Long clientId, DedupEntry{lastSeq, lastReply}> dedup;  // per shard, migrates with shard
-int configNum;
-```
-- Ops: GET (via ReadIndex, not logged), PUT, APPEND, DELETE (logged).
-- Config changes are themselves log entries (`ConfigEntry`) so all replicas switch at the same log position.
-- Shard migration entries: `InsertShard(shardId, configNum, data, dedup)`, `DeleteShard(shardId, configNum)`.
+## 2. Storage and recovery
 
-## 5. Shard controller
-- Config rebalance on Join/Leave: deterministic algorithm moving the minimum number of shards so that group shard counts differ by at most 1; iterate groups in sorted order (deterministic across replicas — **never iterate a HashMap for decisions**).
-- NShards = 16 (constant).
+FileStorage writes segmented, CRC32-protected records. A new term must be durable before entries from that term. Any WAL changes must be flushed before persisting a commit index that depends on them. KvServer also flushes before sending Raft messages or applying entries. A write response follows committed application. GroupCommitStorage is a separate batching experiment.
 
-## 6. Fault-injection simulation (`sim` package)
-- `SimNetwork`: in-JVM message delivery with seeded `Random`: drop probability, delay range, duplication probability, reorder, partitions (sets of node ids), node crash (discard in-memory state, keep `SimDisk`) and restart.
-- `SimDisk`: in-memory files that model fsync: on crash, unsynced writes are lost (or torn randomly).
-- `SimClock`: logical ticks; whole cluster driven by a single-threaded scheduler loop → fully reproducible from a seed.
-- Test runner: `ChaosTest(seed)` runs N clients doing random ops on a small keyspace (10 keys) for T simulated seconds while a nemesis schedules faults; records history.
+On restart the server restores a snapshot, checks recovered term and index bounds, and replays the committed portion of the contiguous log suffix. Recovery truncates at a bad record and discards later segments. This assumes a torn tail. Independent disk corruption requires separate recovery procedures.
 
-## 7. History & linearizability checking
-- History record JSON lines: `{"clientId":1,"op":"put","key":"k3","value":"x","output":null,"call":123456,"return":123789}` (simulated nanos).
-- `tools/porcupine-check/` Go program: reads history, uses `github.com/anishathalye/porcupine` KV model (partitioned by key), outputs `OK`/`ILLEGAL` and writes the HTML visualization.
-- JUnit invokes the checker via ProcessBuilder (skip with a clear message if Go not installed; CI installs Go).
-- Also run a **real TCP** chaos test with a `ProxyTransport` (iptables-free): a TCP proxy between nodes that can drop/partition.
+A local snapshot captures applied state, client sessions and the configuration at the boundary. The driver saves it before removing covered WAL segments. A lagging follower receives chunks with offsets and can request a resend. It retains the suffix only if the boundary term matches. Snapshot and hard-state writers force temporary files and try atomic replacement with a fallback. Power-loss guarantees depend on filesystem behavior.
 
-## 8. Metrics & benchmarks
-Metrics: `raft_term`, `raft_is_leader`, `raft_commit_index`, `raft_apply_lag`, `raft_fsync_seconds` histogram, `raft_elections_total`, `kv_ops_total{op,status}`, `kv_op_latency_seconds`, `shard_migrations_total`.
-Benchmark tool `bench/`: N clients, mix 50/50 or 90/10 read/write, value 100 B, duration; outputs ops/s and p50/p99 to CSV; scripts to plot vs shards and vs group-commit window.
+## 3. Client operations
 
-## 9. Package layout (target)
-```
-jraft/
-├── raft-core/        (RaftCore, messages, Output, Log abstraction — no I/O)
-├── raft-storage/     (WAL, HardStateFile, SnapshotStore)
-├── raft-transport/   (TcpTransport, codec, ProxyTransport)
-├── kv/               (KvStateMachine, ShardKvServer, Clerk)
-├── shardctrler/      (Controller state machine, client)
-├── sim/              (SimNetwork, SimDisk, SimClock, Nemesis, ChaosTest, HistoryRecorder)
-├── bench/
-├── tools/porcupine-check/ (Go)
-└── docs/ (ARCHITECTURE.md, PHASES.md, DECISIONS.md, BUGS.md, RESULTS.md)
-```
+KvClient follows leader hints and retries the same client ID and sequence until its deadline. Use a unique ID and one outstanding request per client. Sessions remember the latest write result and suppress older or repeated writes. Reusing an ID after losing its counter can suppress a new operation.
+
+GET uses ReadIndex. The leader records a barrier and sends a fresh round to confirm leadership with a voter majority. Before committing in its own term it waits through its last log index, including the no-op. The applied index must reach the barrier. A partitioned leader therefore cannot complete a new read alone.
+
+## 4. Simulated migration
+
+The controller orders Join, Leave, Move and Query operations. Groups advance one configuration at a time and apply each transition through their own logs. Their log indexes are independent.
+
+1. The old owner freezes a moving shard in BEPULLING. The destination enters PULLING and rejects requests for it.
+2. The destination pulls values and per-shard sessions. Committed insertion changes its state to GCING, which permits requests.
+3. The previous owner logs deletion. The destination logs completion and returns to SERVING. Configuration numbers guard against stale transfers.
+
+Unmoved shards can continue serving. Loss of an owner quorum can stall migration. The TCP benchmark hashes keys to independent clusters and never runs this controller.
+
+## 5. Verification and operation
+
+Simulated network delays, message loss, duplication, partitions and crash points test retry and recovery paths. The Java checker searches for a legal sequential history per key that respects real-time precedence. Negative controls exercise stale reads. Go tests cross-check selected histories with Porcupine. These checks cover observed single-key operations and give no multi-key transaction guarantee.
+
+The TCP harness starts three nodes in one JVM with file-backed storage and directed proxies. Closing a node without a final flush approximates a crash. Container SIGKILL is a separate experiment. See [decisions](docs/DECISIONS.md) for trade-offs and [results](docs/RESULTS.md) for workload details.

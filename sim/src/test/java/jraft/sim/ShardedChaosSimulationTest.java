@@ -22,4 +22,10 @@ class ShardedChaosSimulationTest {
                 .hasMessageContaining("Reproduce: make shard-chaos-one SEED=4")
                 .rootCause().hasMessageContaining("NOT linearizable");
     }
+
+    /** BUGS.md 2026-11-22: settle() read the latest configuration from a lagging new controller leader. */
+    @Test
+    void regressionSettleUsesTheCommittedLatestConfiguration() {
+        for (long seed : new long[]{954, 3603}) ShardedChaosTest.runSeed(seed);
+    }
 }

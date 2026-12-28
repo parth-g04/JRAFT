@@ -1,0 +1,7 @@
+apiVersion: 1
+providers:
+  - name: jraft
+    folder: J-Raft
+    type: file
+    options:
+      path: /var/lib/grafana/dashboards

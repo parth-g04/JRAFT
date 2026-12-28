@@ -70,3 +70,38 @@ Record each simulation-discovered bug and its regression test here.
 - Root cause: the leader answered *every* AppendReply with another AppendEntries, even when the follower was fully caught up. Each heartbeat therefore started a request/reply chain that never ended, the number of chains grew with every heartbeat, and each duplicated message (duplication storms) forked yet another permanent chain. It existed since Phase 1. It was hidden by the shorter runs and smaller clusters of earlier phases, but already cost time: 500 seeds took 3.5 min in Phase 5.
 - Fix: after a successful reply, send more only if the follower's nextIndex is still within the leader's log; after a rejection, always retry (backtracking). Heartbeats and ReadIndex rounds still go out on their own schedule.
 - Regression test: whole chaos suite; 500 seeds now run in 50 s with more nodes and more work (no seed over a few hundred ms).
+
+## 2026-11-22 — Durable commitIndex ahead of the durable log (found by crash points)
+
+- Symptom: after a crash and restart, a node refused to start (`invalid recovered hard state`, seeds 244, 275, 280, 307, 328, 509, 522, 984). Worse, in seed 552 it started, believed *stale* entries were committed, and the leader later hit `leader attempted to overwrite a committed entry`. That is a safety violation: a replica would apply entries that were never committed.
+- How found: the simulator could only crash a node *between* steps, so any ordering mistake *inside* one step was invisible. A new nemesis fault, **crash points** (`SimDisk.armCrash(n)`), kills the node at its n-th storage call, i.e. half-way through executing a step's outputs. At the same time, `SimDisk` was made faithful to the `Storage` contract: hard state is durable when `persistHardState` returns (as `FileStorage`'s write-temp + fsync + rename is), not at the next WAL flush. The old SimDisk made hard state and WAL durable *together*, which hid the bug. First sweep: 9 of 1,000 seeds failed. `Reproduce: make chaos-one SEED=552`.
+- Root cause: two orderings let `commitIndex` reach disk before the entries it covers.
+  1. Drivers (`SimNode`, `GroupNode`, `StorageOutputHandler`) wrote `hardstate.bin` and *then* fsynced the WAL. A crash between the two left a durable commitIndex pointing past the durable log, or at an un-truncated old suffix.
+  2. `RaftCore.onAppendRequest` placed the PersistHardState of a term change at position 0, *before* AppendToLog, carrying the already advanced commitIndex.
+- Fix: drivers flush the WAL before writing hard state (documented as an ordering rule on `Storage`). `RaftCore` emits the term-change persist before the append (with the *old* commitIndex) and a separate persist of the new commitIndex *after* the append.
+- Regression tests: `RaftCoreDurabilityOrderTest` (fails on the old code), `SimDiskTest.hardStateIsDurableWithoutWaitingForTheWalFlush`, `SimDiskTest.armedCrashPointThrowsBeforeTheNthCallHasAnyEffect`, `ChaosSimulationTest.regressionCrashPointSeedsRecoverWithoutLosingCommittedEntries`.
+
+## 2026-11-22 — Fixing the above exposed the reverse ordering: entries durable before their term
+
+- Symptom: `recovered log must be contiguous after the snapshot and not from a future term` (seeds 307, 328, 570, 1051, 1098, 2596 and 14 others in 3,000).
+- How found: the same crash-point sweep, right after the first fix. My first fix moved the single PersistHardState *after* the append.
+- Root cause: a follower that learns a new term T from an AppendEntries writes entries of term T. If the WAL is synced but the crash comes before the hard state with term T is written, the disk holds entries from a term the node has not durably seen. The original position-0 placement existed for exactly this reason. So the two requirements genuinely conflict for a single write.
+- Fix: two writes. Persist the term change (old commitIndex) **before** the append, and the new commitIndex **after** it. 0 failures in seeds 1–5,000 afterwards.
+- Lesson: an ordering "fix" needs the crash-point sweep re-run, not just the seed that found the bug.
+- Regression tests: `RaftCoreDurabilityOrderTest.termIsPersistedBeforeAppendAndCommitAfterIt`, `ChaosSimulationTest.regressionTermPersistedBeforeEntriesOfThatTerm`.
+
+## 2026-11-22 — Sharded oracle read the latest configuration from a lagging new leader (test-harness bug)
+
+- Symptom: `shard 6 should be SERVING at 100 but is null` (seed 954) and `shard 8 is still held by 100` (seed 3603), only beyond the 500 seeds run so far.
+- How found: sweeping sharded chaos seeds 1–5,000.
+- Root cause: `ShardedChaosTest.settle()` took "the latest configuration" from whichever controller node was LEADER. A node that has just become leader has not yet applied the newest committed configuration (its state machine lags until its no-op commits). `settle()` therefore accepted config #4 while #5 was committed, the groups moved to #5 during the catch-up ticks, and the invariant check compared them against #4. The system was correct; the oracle was not.
+- Fix: `committedLatest()` reads only from a leader whose whole log is committed and applied. `settle()` re-checks after the catch-up ticks and retries if the configuration changed meanwhile.
+- Regression test: `ShardedChaosSimulationTest.regressionSettleUsesTheCommittedLatestConfiguration`.
+
+## 2026-11-22 — Chaos oracle sampled "is there a leader?" at a single tick (test-harness bug)
+
+- Symptom: `no leader after healing` (seed 5533 of 10,000).
+- How found: sweeping chaos seeds 1–10,000.
+- Root cause: after healing, the test waited a fixed 60 ticks and then required a leader at that exact tick. In seed 5533 an election was in progress at that moment; a leader appeared under 40 ticks later. Liveness was fine; the check was too strict.
+- Fix: wait up to 500 ticks for a leader, then 60 more ticks for followers to catch up before comparing state machines.
+- Regression test: `ChaosSimulationTest.regressionSeed5533WaitsForALeaderAfterHealing`.

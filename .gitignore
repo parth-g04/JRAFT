@@ -4,3 +4,10 @@ build/
 data.log
 data/
 *.class
+/.github/modernize/
+/.idea/
+/.vscode/
+/.env
+/.env.local
+/docs/STUDY_GUIDE.md
+/hs_err_pid*.log

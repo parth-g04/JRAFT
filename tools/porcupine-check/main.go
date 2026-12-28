@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/anishathalye/porcupine"
@@ -144,9 +145,10 @@ func readHistory(path string) ([]porcupine.Operation, error) {
 
 func main() {
 	outputPath := flag.String("html", "", "write a visualization to this file when the history is illegal")
+	always := flag.Bool("always-html", false, "also write the visualization for a linearizable history (demo)")
 	flag.Parse()
 	if flag.NArg() != 1 {
-		fmt.Fprintln(os.Stderr, "usage: porcupine-check [--html output.html] HISTORY.jsonl")
+		fmt.Fprintln(os.Stderr, "usage: porcupine-check [--html output.html] [--always-html] HISTORY.jsonl")
 		os.Exit(2)
 	}
 	inputPath := flag.Arg(0)
@@ -159,6 +161,16 @@ func main() {
 	switch result {
 	case porcupine.Ok:
 		fmt.Println("OK")
+		if *always {
+			path := *outputPath
+			if path == "" {
+				path = strings.TrimSuffix(inputPath, filepath.Ext(inputPath)) + ".html"
+			}
+			if err := porcupine.VisualizePath(model, info, path); err != nil {
+				fatal(err)
+			}
+			fmt.Printf("Visualization: %s\n", path)
+		}
 	case porcupine.Illegal:
 		fmt.Println("ILLEGAL")
 		path := *outputPath

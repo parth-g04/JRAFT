@@ -1,5 +1,21 @@
 # Simulation results
 
+## Windows verification on 15 December 2026
+
+The Gradle 9.8.1 wrapper ran on Windows 11 with Temurin 25.0.3 and Java 21 bytecode. The full JUnit run with Go available passed 132 tests with no skips. The following runs used the commands in the [README](../README.md). Times include Gradle startup and task overhead.
+
+| Workload | Observed result | Elapsed |
+|---|---|---:|
+| Single group, seeds 1–10,000 | 10,000 passed, 549,090 snapshots taken, 80,887 installed, 82,388 membership changes | 530.41 s |
+| Sharded simulator, seeds 1–10,000 | 10,000 passed, 44,151 reconfiguration requests, 136,914 shard migrations, 4,320 snapshot installs | 753.17 s |
+| Three TCP nodes in one JVM, seeds 1–10, 20 seconds of faults each | 21,409 completed operations, 613 faults, 112 node stops | 243.73 s |
+
+Each deterministic seed exercises three clients with 40 operations each. The Java checker accepted the histories. Porcupine independently accepted all ten TCP histories. The TCP harness closes nodes without a final flush. Thread scheduling and completed operation counts vary by run. These observations cover the tested executions.
+
+## Historical measurements
+
+The phase reports below come from earlier environments and code revisions. Their timings, commands and operation counts belong to those runs. Use the current README for reproduction. The wrapper writes simulator histories under `sim/build/histories/`.
+
 ## Phase 2: deterministic simulator
 
 - Date: 2026-11-15
@@ -91,3 +107,64 @@ Reading: recovery time follows the number of replayed entries; with a snapshot i
 - Unit tests: rebalance is balanced (2,000 random cases, more groups than shards included), deterministic and independent of group order, and moves exactly as many shards as a brute-force search over all balanced assignments finds necessary; duplicated Join creates one configuration; controller snapshot round trip; full migration lifecycle on two group state machines (freeze, pull with sessions, duplicate retry at the new owner, GC); only the next configuration and only when stable; snapshot mid-migration.
 - Scenario: join 100, 101, 102 then remove 100 under client load: all 180 operations linearizable, every shard ends at its owner.
 - Bugs found by the sharded simulation: none so far.
+
+## Crash points and long sweeps (2026-11-22/23)
+
+- New fault: **crash points**. `SimDisk.armCrash(n)` makes the node die at its n-th storage call, in the middle of executing one step's outputs (between a WAL append and its flush, between flush and hard state, ...). The nemesis arms one at 1-6 calls on half of its crash actions; the node restarts 3 ticks later from whatever was durable.
+- Found immediately: 9 of seeds 1-1000 failed (`invalid recovered hard state`, one `overwrite committed entry`): a durable commitIndex ahead of the durable log. Fixing it exposed the reverse ordering (entries of a new term durable before the term). Both are in [BUGS.md](BUGS.md) with regression seeds; `RaftCoreDurabilityOrderTest` pins the output order.
+- Long sweeps also found two oracle bugs (sharded seeds 954, 3603; chaos seed 5533). Fixed in the oracle, not the protocol.
+- After the fixes, crash points on: **single-group seeds 1-10,000: 0 failures (43 s); sharded seeds 1-10,000: 0 failures (65 s).**
+
+## Phase 8: real network, metrics, benchmarks
+
+Environment for every number below: a 2-vCPU Linux sandbox, JDK 21, local disk, every node and client on one machine. These are not multi-machine numbers.
+
+### Real-TCP chaos (`make real-chaos`)
+
+3 `KvServer` instances in one JVM, each with its own `FileStorage` directory (real fsync) and `TcpTransport`; every directed link goes through a `ProxyTransport`. A seeded nemesis partitions (often the leader), makes links lossy and slow, and stops nodes (close without flush; restart recovers from disk). 3 clients over TCP on 4 keys (so operations contend); the history uses `System.nanoTime` and is checked by `LinearizabilityChecker` and written for Porcupine.
+
+| seed | ops | faults | node stops | result |
+|---:|---:|---:|---:|---|
+| 1 | 13,767 | 65 | 13 | linearizable |
+| 2 | 17,675 | 61 | 10 | linearizable |
+| 3 | 19,566 | 63 | 11 | linearizable |
+| 4 | 19,220 | 64 | 11 | linearizable |
+| 5 | 21,395 | 64 | 11 | linearizable |
+| 6 | 17,417 | 61 | 10 | linearizable |
+| 7 | 21,227 | 60 | 12 | linearizable |
+| 8 | 16,929 | 59 | 12 | linearizable |
+| 9 | 18,796 | 61 | 10 | linearizable |
+| 10 | 18,215 | 59 | 12 | linearizable |
+| **total** | **184,207** | **617** | **112** | |
+
+20 s per seed. Negative control: `RealNetworkChaosTest` feeds the checker a history with a stale read and requires it to be rejected. Seeds fix the fault plan, not thread timing, so a real run is not bit-reproducible like the simulator.
+
+### Throughput (`make bench-cluster`)
+
+3 nodes per group, 8 clients per group, 100-byte values, 1,000 keys, 8 s per run, every write fsynced before reply.
+
+| groups | reads | ops/s | p50 | p99 |
+|---:|---:|---:|---:|---:|
+| 1 | 50% | 1,619 | 4.64 ms | 11.15 ms |
+| 1 | 90% | 6,663 | 1.04 ms | 3.64 ms |
+| 2 | 50% | 1,768 | 7.32 ms | 30.73 ms |
+| 2 | 90% | 8,306 | 1.73 ms | 5.95 ms |
+| 4 | 50% | 1,330 | 3.85 ms | 152.10 ms |
+| 4 | 90% | 9,873 | 2.82 ms | 11.15 ms |
+
+Reading: all groups share 2 cores and one disk, so write-heavy load does not scale with groups here (the fsync rate is the bottleneck, and the p99 at 4 groups is queueing). Read-heavy load still gains from more groups because ReadIndex reads cost a heartbeat round, not an fsync. `KvServer` does not use group commit yet (ADR), which is the obvious next optimization for writes.
+
+### Leader fail-over (`make bench-failover KILLS=50`)
+
+Stop the leader in the local JVM 50 times; measure the time until a new leader is elected and until a client write succeeds again.
+
+| | p50 | p99 | max |
+|---|---:|---:|---:|
+| new leader elected | 414 ms | 481 ms | 481 ms |
+| client unavailability | 383 ms | 497 ms | 497 ms |
+
+Election timeouts are fixed per node (180/210/240 ms at 10 ms ticks). Elections alternate between ~235 ms and ~414 ms: when the node with the shortest timeout starts a PreVote, the voter with the longer timeout still believes the leader is alive and refuses, so the election often waits for the next timeout. That is PreVote working as designed; the effect of randomized timeouts needs measurement.
+
+### Metrics
+
+Each node exports at `/metrics`: `raft_term`, `raft_is_leader`, `raft_commit_index`, `raft_apply_lag`, `raft_elections_total`, `kv_ops_total{op,status}`, `kv_op_latency_seconds`, `raft_fsync_seconds`. `deploy/` has docker-compose (3 nodes + proxy + Prometheus + Grafana) with a provisioned 8-panel dashboard, and `scripts/chaos.sh`. Docker runtime verification remains pending.

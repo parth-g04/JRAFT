@@ -127,8 +127,11 @@ final class SimNode {
         for (Output output : outputs) {
             if (output instanceof Output.PersistHardState state) {
                 try {
-                    storage.persistHardState(new HardState(state.term(), state.votedFor(), state.commitIndex()));
+                    // Log before hard state: hardstate.bin is durable at once, so a commitIndex
+                    // written before the entries it covers are synced would survive a crash that
+                    // loses those entries (BUGS.md 2026-11-22).
                     storage.flush();
+                    storage.persistHardState(new HardState(state.term(), state.votedFor(), state.commitIndex()));
                 } catch (IOException error) {
                     throw new IllegalStateException("simulated hard state persistence failed", error);
                 }

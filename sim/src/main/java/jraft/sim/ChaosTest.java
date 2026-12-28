@@ -11,6 +11,8 @@ public final class ChaosTest {
     /** Faults run for at most this long; then the cluster is healed so remaining ops can finish. */
     private static final int FAULT_TICKS = 2_000;
     private static final int RECOVERY_TICKS = 2_000;
+    /** After healing, a stable cluster must have a leader within this many ticks. */
+    private static final int LEADER_WAIT_TICKS = 500;
     /** Tiny threshold and chunks so every seed compacts, and lagging nodes catch up by InstallSnapshot. */
     static final int SNAPSHOT_THRESHOLD = 8;
     static final int SNAPSHOT_CHUNK_BYTES = 64;
@@ -63,10 +65,16 @@ public final class ChaosTest {
                         + cluster.clock().now() + " nodes=" + cluster.describeNodes());
             }
             cluster.runTicks(60);
+            // A leader may have just stepped down (removed by the nemesis) or an election may be in
+            // progress at this exact tick, so wait a bounded time for one instead of sampling a
+            // single instant (BUGS.md 2026-11-22, seed 5533). Election timeouts are 11-19 ticks.
+            for (int t = 0; t < LEADER_WAIT_TICKS && cluster.configuration() == null; t++) cluster.runTicks(1);
             // Members of the final configuration must agree on the state (removed servers may lag).
             if (cluster.configuration() == null) {
-                throw new IllegalStateException("no leader after healing: " + cluster.describeNodes());
+                throw new IllegalStateException("no leader " + LEADER_WAIT_TICKS + " ticks after healing: "
+                        + cluster.describeNodes());
             }
+            cluster.runTicks(60);   // let followers of a just-elected leader catch up
             List<Map<String, String>> states = new ArrayList<>();
             cluster.memberStateMachines().forEach(machine -> states.add(machine.snapshotView()));
             if (states.size() < 3 || states.stream().distinct().count() != 1) {

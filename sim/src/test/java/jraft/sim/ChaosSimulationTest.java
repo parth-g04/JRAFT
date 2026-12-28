@@ -27,4 +27,22 @@ class ChaosSimulationTest {
                 .hasMessageContaining("Reproduce: make chaos-one SEED=22")
                 .rootCause().hasMessageContaining("NOT linearizable");
     }
+
+    /** BUGS.md 2026-11-22: crash points found a durable commitIndex ahead of the durable log. */
+    @Test
+    void regressionCrashPointSeedsRecoverWithoutLosingCommittedEntries() throws Exception {
+        for (long seed : new long[]{244, 275, 280, 307, 328, 509, 522, 552, 984}) ChaosTest.runSeed(seed);
+    }
+
+    /** BUGS.md 2026-11-22: crash points found log entries durable before their term. */
+    @Test
+    void regressionTermPersistedBeforeEntriesOfThatTerm() throws Exception {
+        for (long seed : new long[]{570, 1051, 1098, 2596}) ChaosTest.runSeed(seed);
+    }
+
+    /** BUGS.md 2026-11-22: the oracle sampled "is there a leader" at one tick during an election. */
+    @Test
+    void regressionSeed5533WaitsForALeaderAfterHealing() throws Exception {
+        ChaosTest.runSeed(5533);
+    }
 }

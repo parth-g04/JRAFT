@@ -5,9 +5,14 @@ import java.util.Random;
 import java.util.Set;
 import java.util.stream.Collectors;
 
-/** Reproducibly schedules partitions, crash/restarts, message-duplication storms and membership changes. */
+/**
+ * Reproducibly schedules partitions, crash/restarts (between steps, or at a crash point inside a
+ * step's storage calls), message-duplication storms and membership changes.
+ */
 public final class Nemesis {
     private final Random random;
+    /** Separate stream for crash-point decisions, so the rest of the schedule stays comparable. */
+    private final Random crashPointRandom;
     private long nextChange;
     private boolean partitioned;
     private boolean storm;
@@ -17,6 +22,7 @@ public final class Nemesis {
 
     public Nemesis(long seed) {
         random = new Random(seed);
+        crashPointRandom = new Random(seed * 13 + 5);
         nextChange = 20 + random.nextInt(11);
     }
 
@@ -41,6 +47,11 @@ public final class Nemesis {
             partitioned = true;
             // Long enough for the majority to elect a new leader and commit writes.
             nextChange = tick + 10 + random.nextInt(31);
+        } else if (action == 1 && crashedNode == 0 && crashPointRandom.nextBoolean()) {
+            // Crash point: the node dies inside one of its next few storage calls, i.e. while it is
+            // half-way through persisting/sending/applying the outputs of one step.
+            cluster.armCrashPoint(randomMember(cluster), 1 + crashPointRandom.nextInt(6));
+            nextChange = tick + 3 + random.nextInt(5);
         } else if (action == 1 && crashedNode == 0) {
             crashedNode = randomMember(cluster);
             cluster.crashNode(crashedNode);

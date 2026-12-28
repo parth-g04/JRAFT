@@ -104,3 +104,37 @@
 - Reason: a group can only lose a shard by committing a configuration entry; after that entry the shard is frozen, so the data the new owner pulls includes every write the old owner ever accepted, and no write is accepted twice (sessions move with the shard). Serving only one configuration step at a time keeps the state per shard small and explainable. Unaffected shards keep serving throughout.
 - Consequence: a group waits for all its migrations (in and out) before applying the next configuration, so a slow peer group delays reconfiguration of its neighbours but never correctness.
 - Simulator: `GroupNode` is a generic Raft host (RaftCore + SimDisk + a service: controller or shard group); `ShardedWorld` runs a controller and three shard groups (12 nodes) on one deterministic network. The single-group `SimCluster` from Phases 2-6 is kept unchanged for its tests.
+
+## Crash points and a SimDisk faithful to the Storage contract (2026-11-22)
+
+- Context: the simulator crashed nodes only *between* steps, so a node never died half-way through executing a step's outputs, which is exactly where persist-ordering bugs live. SimDisk also made hard state durable at the next WAL flush, while `FileStorage` makes it durable immediately.
+- Decision: `SimDisk.armCrash(n)` throws `CrashPoint` at the n-th storage call; `SimCluster`/`ShardedWorld` treat it as a process crash (unsynced writes lost or torn, restart 3 ticks later). The nemesis arms crash points from a separate seeded `Random`, so the rest of the fault schedule keeps its shape. Hard state in SimDisk is durable on return.
+- Consequence: found the commitIndex-ordering bug and its mirror image (BUGS.md 2026-11-22). The driver rule "flush WAL, then write hard state" is now documented on `Storage`.
+
+## Real-I/O runtime lives in a new `server` module (Phase 8)
+
+- Context: Phase 8 needs real processes: TCP, files, fsync and threads.
+- Decision: `server` contains `KvServer` (RaftCore + FileStorage + TcpTransport + KvStateMachine), `KvClient`, `LocalCluster`, `RealNetworkChaos` and the process mains. It reuses `sim`'s `KvStateMachine`, client records, `HistoryRecorder` and `LinearizabilityChecker` instead of copying them, so the real server and the simulated one apply commands with *the same code*. `KvServer` executes outputs exactly like `SimNode` (one event-loop thread owns RaftCore; network threads only enqueue).
+- Alternative considered: move `KvStateMachine` to `kv`. Deferred: it is a pure move with many import changes and no behaviour change, best done as its own commit.
+- Consequence: `server` depends on `sim`. This is acceptable because `sim/src/main` is a library (no test code).
+
+## Real-network scope: one Raft group over TCP; sharding verified in simulation
+
+- Context: The original plan called for "3 groups × 3 + controller" in docker.
+- Decision: the real TCP runtime (local and docker-compose) runs one 3-node group. Sharding, the controller and live migration are verified by the deterministic sharded chaos suite, where faults are reproducible. The cluster benchmark measures multi-group scaling with a *static* shard → group assignment (no controller traffic).
+- Consequence: an honest gap, recorded in RESULTS.md and the README. Next step: a process that drives the existing `ShardKvServer` over `TcpTransport`.
+
+## ProxyTransport: frame-aware TCP proxy instead of iptables
+
+- Decision: every directed link i → j is a `ProxyTransport` that forwards whole `[len][payload]` frames and can partition (close and refuse connections), drop frames with probability p, or delay them. In docker one `ProxyMain` process hosts all six routes behind an HTTP control API driven by `scripts/chaos.sh`.
+- Why: no root or iptables needed, uses ordinary sockets, and drops whole messages (dropping half a frame would just look like a broken connection).
+
+## KvServer flushes pending writes before sending or applying (no group commit yet)
+
+- Decision: `KvServer` uses `FileStorage` directly; each Send/Apply flushes first. `GroupCommitStorage` (Phase 3) batches fsyncs asynchronously, which needs replies to be delayed until the batch is durable; wiring that into the event loop is future work.
+- Consequence: real-TCP write throughput is bounded by fsync latency. The cluster benchmark numbers in RESULTS.md must be read that way.
+
+## Real-network timing: 10 ms ticks, election timeout 150 ms + 30 ms × id, heartbeat 30 ms
+
+- Decision: RaftCore's per-node fixed election timeout (staggered by id, as in the simulator) with 10 ms wall-clock ticks. This gives 180/210/240 ms for nodes 1/2/3.
+- Consequence: PreVote can delay failover across multiple timeout periods. Randomized timeouts would be a RaftCore change and are out of scope.

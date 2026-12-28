@@ -134,8 +134,8 @@ final class GroupNode {
             try {
                 switch (output) {
                     case Output.PersistHardState state -> {
+                        storage.flush();   // log before hard state (see SimNode / BUGS.md 2026-11-22)
                         storage.persistHardState(new HardState(state.term(), state.votedFor(), state.commitIndex()));
-                        storage.flush();
                     }
                     case Output.AppendToLog append -> storage.append(append.entries());
                     case Output.TruncateLog truncate -> storage.truncateFrom(truncate.fromIndex());

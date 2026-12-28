@@ -19,7 +19,7 @@ public final class HistoryRecorder {
     public HistoryRecorder(Path path) {
         this.path = path;
         try {
-            Files.createDirectories(path.getParent());
+            Files.createDirectories(path.toAbsolutePath().getParent());
             Files.deleteIfExists(path);
             Files.createFile(path);
         } catch (IOException error) {

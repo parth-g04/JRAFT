@@ -11,7 +11,7 @@ import org.junit.jupiter.api.Test;
 class PorcupineCheckerIntegrationTest {
     @Test
     void generatedHistoryIsCheckedWhenGoIsInstalled() throws Exception {
-        assumeTrue(goAvailable(), "Go 1.22 is not installed; skipping Porcupine history check");
+        assumeCheckerRunnable();
         long seed = 9001;
         ChaosTest.runSeed(seed);
         CheckerRun run = runChecker(seed);
@@ -21,7 +21,7 @@ class PorcupineCheckerIntegrationTest {
 
     @Test
     void porcupineAlsoFlagsTheStaleReadHistory() throws Exception {
-        assumeTrue(goAvailable(), "Go 1.22 is not installed; skipping Porcupine history check");
+        assumeCheckerRunnable();
         long seed = 22;
         try {
             ChaosTest.runSeed(seed, true); // without ReadIndex: expected to fail the Java checker
@@ -35,7 +35,7 @@ class PorcupineCheckerIntegrationTest {
 
     @Test
     void shardedHistoryWithMigrationsIsLinearizable() throws Exception {
-        assumeTrue(goAvailable(), "Go 1.22 is not installed; skipping Porcupine history check");
+        assumeCheckerRunnable();
         ShardedChaosTest.runSeed(1);
         CheckerRun run = runChecker("sharded-1");
         assertThat(run.exitCode()).as(run.output()).isZero();
@@ -51,12 +51,47 @@ class PorcupineCheckerIntegrationTest {
         Path repoRoot = Path.of(System.getProperty("jraft.repoRoot", "..")).toAbsolutePath();
         Path checkerDirectory = repoRoot.resolve("tools").resolve("porcupine-check");
         Path history = Path.of("build", "histories", historyName + ".jsonl").toAbsolutePath();
-        Process process = new ProcessBuilder("go", "run", ".", history.toString())
-                .directory(checkerDirectory.toFile()).redirectErrorStream(true).start();
+        ProcessBuilder builder = new ProcessBuilder("go", "run", ".", history.toString())
+                .directory(checkerDirectory.toFile()).redirectErrorStream(true);
+        builder.environment().put("GOFLAGS", "-mod=mod");   // fetch porcupine / fill go.sum on first run
+        Process process = builder.start();
         boolean finished = process.waitFor(120, TimeUnit.SECONDS);
         if (!finished) process.destroyForcibly();
         assertThat(finished).as("Porcupine checker should finish").isTrue();
         return new CheckerRun(process.exitValue(), new String(process.getInputStream().readAllBytes()));
+    }
+
+    private static Boolean checkerBuilds;
+    private static String buildOutput = "";
+
+    /**
+     * Skips (with the reason) when Go is missing, or when the checker cannot be built because the
+     * porcupine module cannot be downloaded (offline machine). In CI (env CI=true) or with
+     * -Djraft.requirePorcupine=true, a checker that does not build is a FAILURE, never a skip.
+     */
+    private static void assumeCheckerRunnable() throws Exception {
+        boolean required = "true".equalsIgnoreCase(System.getenv("CI")) || Boolean.getBoolean("jraft.requirePorcupine");
+        if (!goAvailable()) {
+            assertThat(required).as("Go is required in CI but not installed").isFalse();
+            assumeTrue(false, "Go 1.22 is not installed; skipping Porcupine history check");
+        }
+        if (checkerBuilds == null) {
+            Path repoRoot = Path.of(System.getProperty("jraft.repoRoot", "..")).toAbsolutePath();
+            ProcessBuilder builder = new ProcessBuilder("go", "build", "-o", System.getProperty("java.io.tmpdir")
+                    + "/porcupine-check-test", ".").directory(repoRoot.resolve("tools").resolve("porcupine-check").toFile())
+                    .redirectErrorStream(true);
+            builder.environment().put("GOFLAGS", "-mod=mod");
+            Process process = builder.start();
+            boolean finished = process.waitFor(300, TimeUnit.SECONDS);
+            if (!finished) process.destroyForcibly();
+            buildOutput = new String(process.getInputStream().readAllBytes());
+            checkerBuilds = finished && process.exitValue() == 0;
+        }
+        if (!checkerBuilds) {
+            assertThat(required).as("Porcupine checker must build in CI: " + buildOutput).isFalse();
+            assumeTrue(false, "Porcupine checker could not be built (offline? run `cd tools/porcupine-check && go mod tidy`): "
+                    + buildOutput.lines().findFirst().orElse(""));
+        }
     }
 
     private static boolean goAvailable() {

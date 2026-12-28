@@ -33,7 +33,7 @@ import java.util.zip.CRC32;
  * compaction a crash interrupted.
  */
 public final class FileStorage implements Storage {
-    private static final long DEFAULT_SEGMENT_BYTES = 64L * 1024 * 1024;
+    public static final long DEFAULT_SEGMENT_BYTES = 64L * 1024 * 1024;
     private static final int MAX_RECORD_BYTES = 64 * 1024 * 1024;
     private static final int RECORD_HEADER_BYTES = Integer.BYTES * 2;
     private static final int PAYLOAD_FIXED_BYTES = 1 + Long.BYTES + Long.BYTES + Integer.BYTES;
@@ -175,6 +175,16 @@ public final class FileStorage implements Storage {
         flush();
         if (active != null) active.close();
         active = null;
+    }
+
+    /**
+     * Releases the file handle WITHOUT fsync, for "kill -9"-style stops in tests and benchmarks:
+     * only what the protocol already flushed is guaranteed to be on disk.
+     */
+    public void closeWithoutFlush() throws IOException {
+        if (active != null) active.close();
+        active = null;
+        dirty.clear();
     }
 
     @Override public long fsyncCount() { return fsyncCount; }

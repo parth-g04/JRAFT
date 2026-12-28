@@ -10,6 +10,10 @@ import java.util.List;
  * Durable Raft state boundary. append/truncate/compact are buffered until flush; persistHardState
  * and saveSnapshot are durable when they return.
  *
+ * Ordering rule for drivers: call {@link #flush()} BEFORE {@link #persistHardState}. The hard state
+ * carries commitIndex, and a durable commitIndex must never cover log entries (or truncations)
+ * that are not durable yet.
+ *
  * After a snapshot at index i, the log holds only entries i+1 ..; {@link #loadLog()} returns them.
  * Recovery finishes a compaction that a crash interrupted, so loadLog never returns entries
  * already covered by {@link #loadSnapshot()}.

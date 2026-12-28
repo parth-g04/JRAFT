@@ -105,23 +105,41 @@ public final class ShardedChaosTest {
     /**
      * Runs until every group's leader has applied the controller's latest configuration and no
      * migration is in progress, then lets followers catch up. Returns that configuration.
+     *
+     * "Latest" must be the newest configuration the controller has COMMITTED. A controller node
+     * that just became leader may not have applied it yet (its state machine lags its commit
+     * index until its no-op commits), so it is read only from a leader that has applied an entry
+     * of its own term and everything it knows is committed. The check is repeated after the
+     * catch-up ticks, so a configuration that appears meanwhile is never missed (BUGS.md
+     * 2026-11-22, seeds 954 and 3603).
      */
     public static ShardConfig settle(ShardedWorld world) {
-        ShardConfig latest = null;
-        for (int t = 0; t < 4_000; t++) {
-            Integer controllerLeader = world.leaderOf(ShardedWorld.CONTROLLERS);
-            if (controllerLeader != null) {
-                latest = world.controllerService(controllerLeader).machine().latest();
-                if (allGroupsAt(world, latest)) break;
+        for (int attempt = 0; attempt < 10; attempt++) {
+            ShardConfig latest = null;
+            for (int t = 0; t < 4_000; t++) {
+                latest = committedLatest(world);
+                if (latest != null && allGroupsAt(world, latest)) break;
+                world.tick();
             }
-            world.tick();
+            if (latest == null || !allGroupsAt(world, latest)) {
+                throw new IllegalStateException("groups did not settle on the latest configuration " + latest
+                        + " nodes=" + world.describe());
+            }
+            world.runTicks(60);
+            ShardConfig after = committedLatest(world);
+            if (after != null && after.num() == latest.num() && allGroupsAt(world, latest)) return latest;
         }
-        if (latest == null || !allGroupsAt(world, latest)) {
-            throw new IllegalStateException("groups did not settle on the latest configuration " + latest
-                    + " nodes=" + world.describe());
-        }
-        world.runTicks(60);
-        return latest;
+        throw new IllegalStateException("configuration kept changing while settling; nodes=" + world.describe());
+    }
+
+    /** The controller's latest configuration, read only from a leader whose state machine is current. */
+    static ShardConfig committedLatest(ShardedWorld world) {
+        Integer leader = world.leaderOf(ShardedWorld.CONTROLLERS);
+        if (leader == null) return null;
+        var core = world.node(leader).core();
+        boolean ownTermCommitted = core.commitIndex() > 0 && core.lastApplied() == core.commitIndex()
+                && core.lastIndex() == core.commitIndex();
+        return ownTermCommitted ? world.controllerService(leader).machine().latest() : null;
     }
 
     private static boolean allGroupsAt(ShardedWorld world, ShardConfig latest) {

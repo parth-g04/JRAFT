@@ -524,6 +524,14 @@ public final class RaftCore {
             return List.copyOf(outputs);
         }
 
+        // Two ordering rules meet here (BUGS.md 2026-11-22, crash points):
+        //  1. a new term must be durable BEFORE entries of that term are (else recovery finds log
+        //     entries from a "future" term), so the term change is persisted first, with the OLD
+        //     commitIndex;
+        //  2. a new commitIndex must be durable only AFTER the entries it covers, so it is
+        //     persisted again after TruncateLog/AppendToLog (the driver flushes the WAL first).
+        if (termChanged) outputs.add(persistHardState());
+
         int appendFrom = 0;
         while (appendFrom < entries.size()) {
             LogEntry incoming = entries.get(appendFrom);
@@ -548,12 +556,12 @@ public final class RaftCore {
         // were not checked against the leader's log in this request, so they must not be committed.
         long lastVerified = previousIndex + entries.size();
         long newCommit = Math.min(request.leaderCommit(), lastVerified);
-        if (newCommit > commitIndex) {
+        boolean commitAdvanced = newCommit > commitIndex;
+        if (commitAdvanced) {
             commitIndex = newCommit;
-            if (!termChanged) outputs.add(persistHardState());
-            outputs.addAll(applyCommitted());
+            outputs.add(persistHardState());
         }
-        if (termChanged) outputs.add(0, persistHardState());
+        if (commitAdvanced) outputs.addAll(applyCommitted());
         outputs.add(new Output.Send(from, new Message.AppendReply(currentTerm, true,
                 lastVerified, 0, 0, request.readRound())));
         return List.copyOf(outputs);

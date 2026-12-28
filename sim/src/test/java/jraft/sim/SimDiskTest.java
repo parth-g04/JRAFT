@@ -60,4 +60,32 @@ class SimDiskTest {
     }
 
     private static LogEntry entry(int index) { return new LogEntry(index, 1, new byte[]{(byte) index}); }
+
+    @Test
+    void hardStateIsDurableWithoutWaitingForTheWalFlush() throws Exception {
+        // Like FileStorage's hardstate.bin (temp + fsync + rename): durable when the call returns.
+        SimDisk disk = new SimDisk();
+        disk.append(List.of(new LogEntry(1, 1, new byte[]{1})));
+        disk.persistHardState(new HardState(2, 1, 0));
+        disk.crash();
+        assertThat(disk.loadHardState().currentTerm()).isEqualTo(2);
+        assertThat(disk.loadLog()).isEmpty();   // the WAL append was never flushed
+    }
+
+    @Test
+    void armedCrashPointThrowsBeforeTheNthCallHasAnyEffect() throws Exception {
+        SimDisk disk = new SimDisk();
+        disk.armCrash(2);
+        disk.append(List.of(new LogEntry(1, 1, new byte[]{1})));   // call 1 runs
+        boolean crashed = false;
+        try {
+            disk.flush();                                            // call 2 dies before syncing
+        } catch (SimDisk.CrashPoint expected) {
+            crashed = true;
+        }
+        assertThat(crashed).isTrue();
+        disk.crash();
+        assertThat(disk.loadLog()).isEmpty();
+        assertThat(disk.armed()).isFalse();
+    }
 }

@@ -1,8 +1,8 @@
 # Existing implementation audit
 
-## Current structure
+## Historical baseline before the v2 modules were implemented
 
-The original six default-package Java files have been moved unchanged into `kv/src/main/java` so the repository can adopt the requested Gradle multi-module layout without changing runtime behavior. The other modules are scaffolds for later phases.
+The original six default-package Java files have been moved unchanged into `kv/src/main/java` so the repository can adopt the requested Gradle multi-module layout without changing runtime behavior. The other modules were scaffolds at that point.
 
 | Existing class | Current responsibility | Target module |
 | --- | --- | --- |
@@ -45,3 +45,17 @@ The project had no build configuration or tests. Phase 0 adds Gradle Kotlin DSL 
 ## Phase 0 boundary
 
 No Raft behavior was refactored. The target modules beyond the legacy code placement are intentionally empty scaffolds. No functionality was removed.
+
+## Where each v1 problem is fixed in v2
+
+| v1 problem | v2 fix |
+|---|---|
+| No terms or durable `votedFor`; wall-clock timeouts | `RaftCore` (terms, `votedFor`, logical ticks), `HardStateFile` (CRC, fsync, atomic rename) |
+| Votes granted to any requester | `RaftCore.onVoteRequest`: term + log up-to-date check, one vote per term, PreVote |
+| Malformed commands; values without spaces | `ClientWire` / `MessageCodec`: length-prefixed binary frames |
+| Every node acknowledges a PUT locally | Only the leader proposes; reply after commit + apply; followers answer `WRONG_LEADER` |
+| Map updated before persistence | Persist before send/apply (`RaftNode`, `KvServer`, `SimNode`); WAL flushed before hard state |
+| Comma-delimited log, no checksum | `FileStorage`: binary records with CRC32, torn-tail truncation, segments, snapshots |
+| One unbounded thread per client | `KvServer`: a single event-loop thread owns the core; client sockets still have individual reader threads |
+
+The legacy sources remain in `kv/src/main/java`.

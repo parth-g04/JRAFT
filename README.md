@@ -1,107 +1,99 @@
-# J-Raft: Distributed Key-Value Store
+# J-Raft v2
 
-A distributed key-value store built from scratch in Java on the **Raft** consensus algorithm, currently being upgraded to **J-Raft v2**: a deterministic Raft core, a seed-reproducible fault-injection simulator, a durable write-ahead log, exactly-once clients and linearizable reads checked on every simulated run, snapshots with InstallSnapshot, live membership changes, and a sharded store with live shard migration.
+J-Raft is a Java key-value store with a replicated log, crash recovery and fault-injection tests. The **TCP server runs one Raft group**. The **deterministic simulator** also runs a shard controller and multiple groups that migrate data and client sessions under load.
 
-Plan: [PHASES.md](PHASES.md) · Spec: [ARCHITECTURE.md](ARCHITECTURE.md) · Bugs found by simulation: [docs/BUGS.md](docs/BUGS.md) · Results: [docs/RESULTS.md](docs/RESULTS.md) · Decisions: [docs/DECISIONS.md](docs/DECISIONS.md)
-
----
-
-## Status
-
-| Phase | What | Status |
-|------:|------|--------|
-| 0 | Audit of the v1 code, Gradle multi-module build, Makefile, CI | Done |
-| 1 | `RaftCore` as a pure state machine (`step`/`tick`/`propose` → `Output`s), PreVote, fast log backtracking | Done |
-| 2 | Deterministic simulator (`SimNetwork`, `SimClock`, `Nemesis`), history recording, Porcupine checker | Done (200 seeds) |
-| 3 | Durable storage: segmented CRC WAL, atomic hard state, crash recovery, group commit, crash/restart chaos | Done (500 seeds) |
-| 4 | Exactly-once client sessions + linearizable ReadIndex reads, linearizability checked on every seed | Done (500 seeds) |
-| 5 | Snapshots, WAL compaction, chunked InstallSnapshot | Done (500 seeds) |
-| 6 | Membership changes: single-server, learners, leader removal | Done (500 seeds) |
-| 7 | Shard controller + sharded KV with live migration | Done (500 seeds) |
-| 8 | Real-TCP chaos, metrics dashboard, benchmarks | Next |
-| 9 | Polish | Planned |
-
-## What is implemented today
-
-### Raft core (`raft-core`): no threads, no I/O, no clock
-- `RaftCore` is a deterministic state machine. Time is logical **ticks**. Every side effect is returned as an ordered `Output` (`PersistHardState`, `AppendToLog`, `TruncateLog`, `Send`, `ApplyEntries`), so the same code runs under the real driver and under the simulator.
-- Leader election with randomized timeouts and **PreVote**, so a partitioned node cannot inflate terms and depose a healthy leader.
-- Log replication with **fast backtracking** (`conflictIndex`/`conflictTerm`), a commit rule that only counts current-term entries (Raft Figure 8), and in-order apply.
-- A new leader commits a **no-op** from its own term, so it learns its commit index quickly.
-- **Snapshots and log compaction:** when the log passes a threshold, the state machine (including client sessions) is snapshotted and the log prefix is dropped. Indexes stay stable through an offset log (`lastIncludedIndex`/`lastIncludedTerm`).
-- **Membership changes:** `addServer`/`removeServer`, one server at a time through configuration log entries that take effect as soon as they are appended. New servers join as non-voting **learners** and are promoted once caught up; a leader that removes itself steps down after the change commits. Quorums for commit, elections and ReadIndex always use the current voters.
-- **InstallSnapshot:** a follower that is too far behind receives the leader's snapshot in chunks, resumable after loss or restart, then continues with normal AppendEntries (bounded batches).
-- **ReadIndex** linearizable reads without writing to the log: the leader records the commit index, proves it is still leader by collecting heartbeat acks for a fresh *read round* from a majority, waits until that index is applied, then serves the read. An isolated old leader never confirms a round, so it can never return stale data.
-
-### Exactly-once clients
-- Every request carries `(clientId, sequence)`. The replicated state machine keeps a **session table** (`lastSequence`, `lastReply`) per client. A retried write, even one committed twice through two different leaders, is applied once and answered from the cache.
-- Followers answer `WRONG_LEADER` with a leader hint; clients follow the hint or retry another node on timeout.
-
-### Durable storage (`raft-storage`)
-- **WAL segments**: `[len][crc32][type][index][term][payload]` records, rolled at 64 MB.
-- **Recovery**: replay all segments and truncate at the first bad CRC or torn record. Tested by crashing at *every byte offset* of a write.
-- **Hard state** (`term`, `votedFor`, `commitIndex`): CRC-protected and written with write-temp → `fsync` → atomic rename.
-- **Snapshot files** (`snapshots/snap-<index>-<term>.bin`, CRC-protected, temp + fsync + rename) are made durable *before* WAL segments they cover are deleted. Recovery loads the newest valid snapshot, replays only the WAL after it, and finishes any compaction a crash interrupted. 1M-entry recovery: 1.27 s from the WAL alone, 91 ms with a snapshot.
-- **Group commit**: concurrent appends share one `force(true)` per window.
-- **Persist before send**: the driver (`RaftNode`) fsyncs before any message leaves or any entry is applied, verified by a spy test.
-- Metric: `raft_fsync_seconds` (Micrometer timer `raft.fsync`).
-
-### Deterministic simulation (`sim`)
-- One single-threaded scheduler drives a 3-node cluster from a **seed**, so every run is exactly reproducible.
-- `SimNetwork`: drop, delay, duplicate, reorder, partition.
-- `SimDisk`: loses unsynced writes on crash and may keep a torn prefix of unsynced appends, just like a real disk. Snapshots are atomic; compaction becomes durable only at the next flush, so crashes land between the two.
-- Five server processes; the nemesis adds and removes servers (often the leader) while faults are running.
-- Chaos runs with a snapshot every **8** entries and **64-byte** chunks, so nearly every seed compacts and catches a node up by InstallSnapshot.
-- `Nemesis`: random partitions (often isolating the current leader), node crash/restart, and message-duplication storms. Three concurrent clients retry against the same and different leaders.
-- Every seed's history is checked for **linearizability** in-process (`LinearizabilityChecker`) and written to `build/histories/<seed>.jsonl` for the independent Porcupine-based Go checker in `tools/porcupine-check`.
-- **Negative control:** with ReadIndex switched off (`unsafeLocalReads`), the checker flags stale reads, so passing seeds actually mean something.
-- A failing seed prints `Reproduce: make chaos-one SEED=<n>`.
-
-### Sharded store (`shardctrler`, `kv`)
-- **Shard controller:** its own Raft group storing numbered configurations (16 shards → replica group). `Join`/`Leave`/`Move` are logged with client sessions; `Query` is a ReadIndex read. Rebalancing is deterministic and moves the minimum number of shards (checked against brute force).
-- **Shard groups:** each a Raft group. Configuration changes and every migration step (`Reconfigure`, `InsertShards`, `DeleteShards`, `GcDone`) are log entries, so all replicas switch at the same log position, one configuration at a time.
-- **Live migration:** a shard that leaves is frozen; the new owner **pulls** its data and its client-session table, then tells the old owner to garbage-collect it. Shards that are not moving keep serving. Requests for shards a group does not serve get `WRONG_GROUP`, and the clerk refreshes its configuration and retries with the same `(clientId, seq)`.
-- Simulated with a controller and three shard groups (12 Raft nodes): joins, leaves and moves under partitions, crashes and duplication; every history is checked for linearizability over all keys.
-
----
+[Architecture](ARCHITECTURE.md) · [Milestones](PHASES.md) · [Decisions](docs/DECISIONS.md) · [Bug diary](docs/BUGS.md) · [Results](docs/RESULTS.md) · [Legacy audit](docs/AUDIT.md)
 
 ## Build and test
 
-Requires **JDK 21 or newer**. The Gradle wrapper is included, so no Gradle install is needed. Go 1.22 is needed only for the linearizability checker.
+Use JDK 21 (CI) or JDK 25 (tested on Windows). The Gradle 9.8.1 wrapper compiles against Java 21. The first build needs network access. Install Go 1.22 or later for [Porcupine](https://github.com/anishathalye/porcupine). Its integration tests can skip locally when Go or the dependency is unavailable. CI requires them.
 
-```bash
-make test             # unit tests + 50-seed quick chaos     (or: ./gradlew test)
-make chaos SEEDS=500  # long simulation                     (or: ./gradlew :sim:chaos -Pseed=1 -Pseeds=500)
-make chaos-one SEED=81
-make shard-chaos SEEDS=300   # sharded store: controller + 3 groups, joins/leaves under faults
-make shard-chaos-one SEED=4
-make bench            # group-commit window benchmark → CSV
-./gradlew :bench:recoveryBenchmark   # recovery time, 1M entries, with/without snapshot
-make check-history FILE=build/histories/123.jsonl   # Porcupine: OK / ILLEGAL (+ HTML visualization)
+From the repository root in PowerShell run
+
+```powershell
+.\gradlew.bat clean build --continue
+.\gradlew.bat :sim:chaos -Pseed=1 -Pseeds=10000
+.\gradlew.bat :sim:shardChaos -Pseed=1 -Pseeds=10000
+.\gradlew.bat :server:realChaos -Pseed=1 -Pseconds=20 -Pruns=10
 ```
 
-On Windows without `make`, use `gradlew.bat` with the same task names.
+The build includes JUnit tests, 50 single-group seeds, 20 sharded seeds and a six-second TCP test. Start with the build. The longer runs above write thousands of histories. For a single simulation use `-Pseeds=1` with the failing seed. On Linux use `./gradlew` or the Makefile. Reproduce: `make chaos-one SEED=<n>` (sharded runs use `make shard-chaos-one SEED=<n>`).
+
+Simulator histories live in `sim/build/histories/`. The standalone TCP task uses `build/histories/`. To check a TCP history independently on Windows run
+
+```powershell
+Push-Location tools/porcupine-check
+go test -mod=mod ./...
+go run -mod=mod . ../../build/histories/real-1.jsonl
+Pop-Location
+```
+
+## What happens to a request
+
+A client follows leader hints and retries with the same sequence number. The leader replicates PUT and APPEND through Raft. A majority of voters must store a current-term entry before the leader advances commitment by counting replicas. The server flushes dependent WAL changes before persisting commit progress and responds after application. Snapshots include the most recent write result per client. Use unique client IDs and one operation at a time per client.
+
+GET uses ReadIndex to confirm leadership with a quorum and waits for application through a safe index. The [architecture](ARCHITECTURE.md) explains PreVote, election safety, recovery, learners and the simulated shard handoff.
+
+## Fault testing
+
+The simulator schedules ticks and messages from a seed. It injects partitions, duplication, loss, crashes, restarts and interruptions between storage calls. It checks histories for single-key linearizability and checks convergence after healing. The sharded workload also checks ownership after migration. The tests include negative controls for stale reads.
+
+The local TCP harness connects three servers through proxies in one JVM. It uses real files and stops nodes without a final flush. Thread scheduling varies across runs. Only the separate Docker script sends SIGKILL to container processes.
+
+## Benchmarks
+
+```powershell
+.\gradlew.bat :bench:clusterBenchmark :bench:failoverBenchmark :bench:storageBenchmark :bench:recoveryBenchmark --continue
+```
+
+The cluster benchmark compares 50% and 90% reads with 8 clients per group across 1, 2 and 4 independent groups on one host. Client count increases with group count. This measures static key routing and shared resource contention. See [historical measurements](docs/RESULTS.md) for earlier numbers and methodology. Hardware, filesystem and workload affect the results.
+
+## Optional Docker demo
+
+The Compose configuration targets a trusted development machine. Docker runtime verification is pending. Use a fresh Compose project with empty volumes for the workload, which starts client sequences from scratch. Keep the unauthenticated control and client ports private.
+
+```powershell
+docker compose -p jraftdemo -f deploy/docker-compose.yml config
+docker compose -p jraftdemo -f deploy/docker-compose.yml up -d --build
+docker compose -p jraftdemo -f deploy/docker-compose.yml ps
+.\gradlew.bat :server:workload -Pseconds=60
+docker compose -p jraftdemo -f deploy/docker-compose.yml down
+```
+
+Wait for a leader before the workload. Check the three `/metrics` endpoints on ports 9101–9103 for `raft_is_leader`. Prometheus on 9090 scrapes each node every second. Grafana on 3000 provisions the J-Raft cluster dashboard. Client ports are 8001–8003. The proxy control API uses 9000. The shutdown command preserves node volumes. The Makefile's docker-down target removes volumes. The Bash chaos script targets the default Compose project unless COMPOSE_PROJECT_NAME is set.
 
 ## Module layout
 
 ```
-raft-core/       RaftCore, Message, Output, LogEntry   (pure logic, no I/O)
-raft-storage/    FileStorage (WAL), HardStateFile, GroupCommitStorage
-raft-transport/  RaftNode driver, Transport, StorageOutputHandler
-sim/             SimCluster, SimNode (KV server), Clerk, KvStateMachine, SimNetwork, SimDisk,
-                 ShardedWorld, GroupNode, ShardedClerk, ShardedNemesis, ShardedChaosTest,
-                 Nemesis, ChaosTest, HistoryRecorder, LinearizabilityChecker
-kv/              ShardKvStateMachine, ShardKvServer (migration logic); v1 server in the default package
-shardctrler/     ShardConfig, Rebalancer, ControllerStateMachine
-bench/           storage benchmark (system benchmarks in Phase 8)
-tools/porcupine-check/   Go linearizability checker
+raft-core/       RaftCore, Message, Output, LogEntry, Configuration  (pure logic: no I/O, threads, clock)
+raft-storage/    FileStorage (WAL segments, CRC, fsync), HardStateFile, SnapshotFile, GroupCommitStorage
+raft-transport/  MessageCodec, Frames, TcpTransport, ProxyTransport, RaftNode driver, StorageOutputHandler
+kv/              ShardKvStateMachine, ShardKvServer (migration logic); the v1 server (default package)
+shardctrler/     ShardConfig, Rebalancer (minimal moves), ControllerStateMachine
+sim/             SimCluster/SimNode, ShardedWorld/GroupNode, SimNetwork, SimDisk (crash points), SimClock,
+                 Nemesis, ShardedNemesis, ChaosTest, ShardedChaosTest, KvStateMachine, Clerk,
+                 HistoryRecorder, LinearizabilityChecker
+server/          KvServer (real node), KvClient, LocalCluster, RealNetworkChaos, ServerMain, ProxyMain,
+                 WorkloadMain, MetricsEndpoint (Prometheus)
+bench/           StorageBenchmark, RecoveryBenchmark, ClusterBenchmark, FailoverBenchmark
+tools/porcupine-check/   Go checker (Porcupine KV model partitioned by key, HTML visualization)
+deploy/          Dockerfile, docker-compose (nodes + proxy + Prometheus + Grafana), dashboard
+scripts/chaos.sh chaos controller for the docker cluster
 ```
+
+## Limitations
+
+- The real-TCP runtime is **one** Raft group. Sharding and migration are verified in the
+  deterministic simulator. A `ShardKvServer` process over `TcpTransport` is the next step.
+- Election timeouts are **fixed and staggered per node** (single-group simulator: `9 + 2·id` ticks; real: 180/210/240 ms),
+  not randomized. PreVote may require multiple timeout periods.
+- `KvServer` flushes pending WAL changes before Raft sends and application; it does not yet use `GroupCommitStorage`.
+- Real-network runs fix the *fault plan* by seed, not the thread interleaving. They are checked
+  every time, but replaying one is not bit-exact like the simulator.
 
 ---
 
-## The original v1 server (still available)
-
-The first version is kept in `kv/src/main/java`: a thread-per-client socket server with heartbeats, leader election and a local append-only `data.log`.
+## The original v1 server
 
 ```bash
 cd kv/src/main/java
@@ -112,7 +104,7 @@ java Server 5002    # terminal 3
 java Client         # interact with the cluster
 ```
 
-Kill the leader (Ctrl+C) and another node is elected within a few seconds. Restart the old node and it rejoins as a follower.
+The legacy commands are retained for historical reference. The v2 test suite targets the modular implementation.
 
 ---
 

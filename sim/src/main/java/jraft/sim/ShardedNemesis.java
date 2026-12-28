@@ -12,6 +12,8 @@ import java.util.SortedSet;
  */
 public final class ShardedNemesis {
     private final Random random;
+    /** Separate stream for crash-point decisions. */
+    private final Random crashPointRandom;
     private final ShardedWorld world;
     private final ShardedAdmin admin;
     private long nextChange;
@@ -24,6 +26,7 @@ public final class ShardedNemesis {
 
     public ShardedNemesis(long seed, ShardedWorld world, ShardedAdmin admin) {
         this.random = new Random(seed ^ 0x5DEECE66DL);
+        this.crashPointRandom = new Random((seed ^ 0x5DEECE66DL) * 13 + 5);
         this.world = world;
         this.admin = admin;
         this.nextChange = 30 + random.nextInt(20);
@@ -45,6 +48,10 @@ public final class ShardedNemesis {
             world.network().partition(List.of(Set.of(isolated), Set.copyOf(others)));
             partitioned = true;
             nextChange = tick + 10 + random.nextInt(31);
+        } else if (action == 1 && crashed == 0 && crashPointRandom.nextBoolean()) {
+            // Crash point: die inside one of the node's next storage calls (mid-step).
+            world.armCrashPoint(pickNode(), 1 + crashPointRandom.nextInt(6));
+            nextChange = tick + 3 + random.nextInt(8);
         } else if (action == 1 && crashed == 0) {
             crashed = pickNode();
             world.crashNode(crashed);

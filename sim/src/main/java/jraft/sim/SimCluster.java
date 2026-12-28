@@ -60,6 +60,9 @@ public final class SimCluster {
     private long membershipChanges;
     private long leaderRemovals;
     private long snapshotsInstalled;
+    private long crashPoints;
+    /** Nodes that died at a crash point: id -> tick at which they restart. */
+    private final Map<Integer, Long> pendingRestarts = new TreeMap<>();
     private HistoryRecorder historyRecorder;
     private long historySeed;
 
@@ -98,17 +101,17 @@ public final class SimCluster {
 
     public void tick() {
         long now = clock.advance();
+        restartDueNodes(now);
         if (nemesis != null) nemesis.onTick(now, this);
-        nodes.values().forEach(SimNode::tick);
+        for (int id : List.copyOf(nodes.keySet())) guarded(id, SimNode::tick);
         for (SimNetwork.Delivery delivery : network.drainDue(now)) {
-            SimNode target = nodes.get(delivery.to());
-            if (target != null) target.receive(delivery.from(), delivery.message());
+            guarded(delivery.to(), target -> target.receive(delivery.from(), delivery.message()));
         }
         while (!clientQueue.isEmpty() && clientQueue.peek().at() <= now) {
             ClientEnvelope envelope = clientQueue.remove();
             if (envelope.request() != null) {
-                SimNode target = nodes.get(envelope.nodeId());   // null if crashed: request lost
-                if (target != null) target.onClientRequest(envelope.request());
+                // A crashed node is absent: the request is lost and the client retries.
+                guarded(envelope.nodeId(), target -> target.onClientRequest(envelope.request()));
             } else {
                 Client client = clients.get(envelope.reply().clientId());
                 if (client != null) client.onReply(envelope.reply());
@@ -118,6 +121,41 @@ public final class SimCluster {
     }
 
     public void runTicks(int ticks) { for (int i = 0; i < ticks; i++) tick(); }
+
+    /**
+     * Runs one call into a node. If its disk reaches an armed crash point, the process dies right
+     * there, in the middle of executing its outputs: unsynced writes are lost (or torn) and the
+     * node restarts from its disk a few ticks later.
+     */
+    private void guarded(int id, java.util.function.Consumer<SimNode> call) {
+        SimNode node = nodes.get(id);
+        if (node == null) return;
+        try {
+            call.accept(node);
+        } catch (SimDisk.CrashPoint crash) {
+            crashPoints++;
+            crashNode(id);
+            pendingRestarts.put(id, clock.now() + 3);
+        }
+    }
+
+    private void restartDueNodes(long now) {
+        var due = pendingRestarts.entrySet().iterator();
+        while (due.hasNext()) {
+            var restart = due.next();
+            if (restart.getValue() > now) continue;
+            due.remove();
+            restartNode(restart.getKey());
+        }
+    }
+
+    /** Arms {@code id}'s disk to crash at its {@code calls}-th storage call from now. */
+    void armCrashPoint(int id, int calls) {
+        if (nodes.containsKey(id)) disks.get(id).armCrash(calls);
+    }
+
+    /** Crashes that happened at an armed crash point (mid-output). */
+    public long crashPoints() { return crashPoints; }
 
     // ---------------- client channel ----------------
 
@@ -159,15 +197,18 @@ public final class SimCluster {
     public RaftCore.ConfigChangeStatus addServer(int server) {
         SimNode leader = leader();
         if (leader == null) return RaftCore.ConfigChangeStatus.NOT_LEADER;
-        RaftCore.ConfigChangeStatus status = leader.addServer(server);
-        if (status == RaftCore.ConfigChangeStatus.ACCEPTED) membershipChanges++;
-        return status;
+        RaftCore.ConfigChangeStatus[] status = { RaftCore.ConfigChangeStatus.NOT_LEADER };
+        guarded(leader.core().id(), node -> status[0] = node.addServer(server));
+        if (status[0] == RaftCore.ConfigChangeStatus.ACCEPTED) membershipChanges++;
+        return status[0];
     }
 
     public RaftCore.ConfigChangeStatus removeServer(int server) {
         SimNode leader = leader();
         if (leader == null) return RaftCore.ConfigChangeStatus.NOT_LEADER;
-        RaftCore.ConfigChangeStatus status = leader.removeServer(server);
+        RaftCore.ConfigChangeStatus[] result = { RaftCore.ConfigChangeStatus.NOT_LEADER };
+        guarded(leader.core().id(), node -> result[0] = node.removeServer(server));
+        RaftCore.ConfigChangeStatus status = result[0];
         if (status == RaftCore.ConfigChangeStatus.ACCEPTED) {
             membershipChanges++;
             if (server == leader.core().id()) leaderRemovals++;
@@ -209,6 +250,8 @@ public final class SimCluster {
 
     public void finishFaults() {
         if (nemesis != null) nemesis.finish(this);
+        disks.values().forEach(SimDisk::disarm);
+        pendingRestarts.clear();
         if (duplicateStorm) setDuplicateStorm(false);
         for (int id : ALL_NODE_IDS) restartNode(id);
         network.heal();

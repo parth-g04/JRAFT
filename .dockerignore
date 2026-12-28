@@ -1,0 +1,11 @@
+.git
+.github
+**/.gradle
+**/build
+**/.env*
+**/data
+**/*.log
+**/*.jsonl
+docs
+.idea
+.vscode

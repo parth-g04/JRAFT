@@ -53,6 +53,8 @@ public final class ShardedWorld {
     private long eventTick = -1;
     private long eventCounter;
     private long snapshotsInstalled;
+    private long crashPoints;
+    private final Map<Integer, Long> pendingRestarts = new TreeMap<>();
     private HistoryRecorder history;
 
     public ShardedWorld(long seed, boolean faults, int snapshotThreshold, int snapshotChunkBytes) {
@@ -94,10 +96,10 @@ public final class ShardedWorld {
 
     public void tick() {
         long now = clock.advance();
-        for (GroupNode node : List.copyOf(nodes.values())) node.tick();
+        restartDueNodes(now);
+        for (int id : List.copyOf(nodes.keySet())) guarded(id, GroupNode::tick);
         for (SimNetwork.Delivery delivery : network.drainDue(now)) {
-            GroupNode target = nodes.get(delivery.to());
-            if (target != null) target.receive(delivery.from(), delivery.message());
+            guarded(delivery.to(), target -> target.receive(delivery.from(), delivery.message()));
         }
         while (!appQueue.isEmpty() && appQueue.peek().at() <= now) {
             Envelope envelope = appQueue.remove();
@@ -105,11 +107,10 @@ public final class ShardedWorld {
                 Client client = clients.get((long) envelope.to());
                 if (client != null) client.onMessage(envelope.from(), envelope.message());
             } else {
-                GroupNode target = nodes.get(envelope.to());
                 // Server-to-server messages obey partitions; client messages do not.
                 boolean serverToServer = envelope.from() < 1_000;
-                if (target != null && (!serverToServer || network.connected(envelope.from(), envelope.to()))) {
-                    target.onAppMessage(envelope.from(), envelope.message());
+                if (!serverToServer || network.connected(envelope.from(), envelope.to())) {
+                    guarded(envelope.to(), target -> target.onAppMessage(envelope.from(), envelope.message()));
                 }
             }
         }
@@ -117,6 +118,32 @@ public final class ShardedWorld {
     }
 
     public void runTicks(int ticks) { for (int i = 0; i < ticks; i++) tick(); }
+
+    /** Calls into a node; an armed crash point kills it mid-step and restarts it 3 ticks later (see SimCluster). */
+    private void guarded(int id, java.util.function.Consumer<GroupNode> call) {
+        GroupNode node = nodes.get(id);
+        if (node == null) return;
+        try {
+            call.accept(node);
+        } catch (SimDisk.CrashPoint crash) {
+            crashPoints++;
+            crashNode(id);
+            pendingRestarts.put(id, clock.now() + 3);
+        }
+    }
+
+    private void restartDueNodes(long now) {
+        var due = pendingRestarts.entrySet().iterator();
+        while (due.hasNext()) {
+            var restart = due.next();
+            if (restart.getValue() > now) continue;
+            due.remove();
+            restartNode(restart.getKey());
+        }
+    }
+
+    void armCrashPoint(int id, int calls) { if (nodes.containsKey(id)) disks.get(id).armCrash(calls); }
+    public long crashPoints() { return crashPoints; }
 
     /** Sends an application message (client request/reply, migration RPC) with seeded faults. */
     public void sendApp(int from, int to, Object message) {
@@ -160,6 +187,8 @@ public final class ShardedWorld {
     }
 
     public void healAll() {
+        disks.values().forEach(SimDisk::disarm);
+        pendingRestarts.clear();
         for (int id : allNodeIds()) restartNode(id);
         network.heal();
         if (duplicateStorm) setDuplicateStorm(false);
