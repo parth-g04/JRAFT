@@ -167,4 +167,8 @@ Election timeouts are fixed per node (180/210/240 ms at 10 ms ticks). Elections 
 
 ### Metrics
 
-Each node exports at `/metrics`: `raft_term`, `raft_is_leader`, `raft_commit_index`, `raft_apply_lag`, `raft_elections_total`, `kv_ops_total{op,status}`, `kv_op_latency_seconds`, `raft_fsync_seconds`. `deploy/` has docker-compose (3 nodes + proxy + Prometheus + Grafana) with a provisioned 8-panel dashboard, and `scripts/chaos.sh`. Docker runtime verification remains pending.
+Each node exports at `/metrics`: `raft_term`, `raft_is_leader`, `raft_commit_index`, `raft_apply_lag`, `raft_elections_total`, `kv_ops_total{op,status}`, `kv_op_latency_seconds`, `raft_fsync_seconds`. `deploy/` has docker-compose (3 nodes + proxy + Prometheus + Grafana) with a provisioned 8-panel dashboard, and `scripts/chaos.sh`. See the Docker failover results below.
+
+## Docker failover
+
+On Docker Desktop with WSL 2, a 30-second workload completed 2,649 operations. After node 1 stopped, node 3 became leader in term 2. Node 1 rejoined and all three reached commit index 1,579. The Java checker and Porcupine accepted the history. Prometheus scraped all three targets and Grafana served the dashboard. This run tested leader failover without the randomized Bash script.

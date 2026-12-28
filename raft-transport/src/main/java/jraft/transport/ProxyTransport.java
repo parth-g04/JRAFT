@@ -99,7 +99,7 @@ public final class ProxyTransport implements Closeable {
         try (client; upstream) {
             client.setTcpNoDelay(true);
             upstream.setTcpNoDelay(true);
-            upstream.connect(target, 500);
+            upstream.connect(new InetSocketAddress(target.getHostString(), target.getPort()), 500);
             DataInputStream in = new DataInputStream(new BufferedInputStream(client.getInputStream()));
             DataOutputStream out = new DataOutputStream(new BufferedOutputStream(upstream.getOutputStream()));
             while (!closed && !partitioned) {

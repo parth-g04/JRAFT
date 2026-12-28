@@ -1,3 +1,4 @@
+name: jraft
 # Real multi-process cluster (Phase 8): 3 KV nodes + 1 proxy host + Prometheus + Grafana.
 # Every Raft link i -> j goes through the proxy host (route "i-j"), so scripts/chaos.sh can
 # partition nodes, make links lossy, and kill/restart containers while WorkloadMain runs.

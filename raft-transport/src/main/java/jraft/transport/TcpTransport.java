@@ -163,7 +163,7 @@ public final class TcpTransport implements Transport, Closeable {
             Socket fresh = new Socket();
             try {
                 fresh.setTcpNoDelay(true);
-                fresh.connect(address, CONNECT_TIMEOUT_MILLIS);
+                fresh.connect(new InetSocketAddress(address.getHostString(), address.getPort()), CONNECT_TIMEOUT_MILLIS);
             } catch (IOException | RuntimeException error) {
                 closeQuietly(fresh);
                 throw error instanceof IOException io ? io : new SocketException(error.getMessage());

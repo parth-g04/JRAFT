@@ -50,7 +50,7 @@ The cluster benchmark compares 50% and 90% reads with 8 clients per group across
 
 ## Optional Docker demo
 
-The Compose configuration targets a trusted development machine. Docker runtime verification is pending. Use a fresh Compose project with empty volumes for the workload, which starts client sequences from scratch. Keep the unauthenticated control and client ports private.
+The Compose configuration targets a trusted development machine. The [Docker failover test](docs/RESULTS.md#docker-failover) passed on Windows with WSL 2. Use a fresh Compose project with empty volumes for the workload, which starts client sequences from scratch. Keep the unauthenticated control and client ports private.
 
 ```powershell
 docker compose -p jraftdemo -f deploy/docker-compose.yml config
